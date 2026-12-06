@@ -32,6 +32,12 @@ pub fn patch_for(root: &Path, spec: &str) -> Option<String> {
         "diff",
         "--no-color",
         "--no-ext-diff",
+        // The parser reads `a/` and `b/` headers and classifies whole hunks, so
+        // `diff.mnemonicPrefix`, `diff.noprefix` and `diff.interHunkContext`
+        // from the user's git config must not reshape the patch.
+        "--src-prefix=a/",
+        "--dst-prefix=b/",
+        "--inter-hunk-context=0",
         "-M",
         "-U0",
     ]);
@@ -309,6 +315,61 @@ index 4444444..0000000
 -fn b() {}
 -fn c() {}
 ";
+
+    /// Runs git in `dir` with a fixed identity, so the test needs no global config.
+    fn git(dir: &Path, args: &[&str]) {
+        let ok = Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args([
+                "-c",
+                "user.name=test",
+                "-c",
+                "user.email=test@example.invalid",
+            ])
+            .args(["-c", "commit.gpgsign=false"])
+            .args(args)
+            .status()
+            .expect("git runs")
+            .success();
+        assert!(ok, "git {args:?} failed");
+    }
+
+    #[test]
+    fn user_diff_config_does_not_reshape_the_patch() {
+        let dir =
+            std::env::temp_dir().join(format!("codescape-diff-config-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        // A file under `b/`, so a patch without prefixes cannot pass by accident.
+        std::fs::create_dir_all(dir.join("b")).unwrap();
+        git(&dir, &["init", "-q"]);
+        std::fs::write(dir.join("b/lib.rs"), "l1\nl2\nl3\nl4\nl5\nl6\n").unwrap();
+        git(&dir, &["add", "."]);
+        git(&dir, &["commit", "-q", "-m", "base"]);
+        // Line 2 is replaced and line 4 is inserted, two lines apart.
+        std::fs::write(dir.join("b/lib.rs"), "l1\nL2\nl3\nnew\nl4\nl5\nl6\n").unwrap();
+
+        let sources = vec![source("b/lib.rs", 7)];
+        for (key, value) in [
+            ("diff.mnemonicPrefix", "true"),
+            ("diff.noprefix", "true"),
+            ("diff.interHunkContext", "3"),
+        ] {
+            git(&dir, &["config", key, value]);
+            let patch = patch_for(&dir, "HEAD").expect("git diff");
+            let (ov, dropped) = overlay(&patch, &sources, "test".into());
+            assert_eq!(dropped, 0, "{key}");
+            assert!(ov.deleted.is_empty(), "{key}: {:?}", ov.deleted);
+            let f = ov.files[0]
+                .as_ref()
+                .unwrap_or_else(|| panic!("{key}: b/lib.rs is marked"));
+            assert_eq!((f.added, f.removed), (2, 1), "{key}");
+            assert_eq!(f.marks[1], M_CHANGED, "{key}");
+            assert_eq!(f.marks[3], M_ADDED, "{key}");
+            git(&dir, &["config", "--unset", key]);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn remote_urls_reduce_to_a_gh_slug() {
