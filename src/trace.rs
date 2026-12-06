@@ -68,6 +68,35 @@ impl<'a> P<'a> {
         false
     }
 
+    /// One `\uXXXX` escape, already past the `\u`. A high surrogate
+    /// (D800-DBFF) must be followed by a low surrogate (DC00-DFFF), and the
+    /// pair combines into one supplementary-plane character. Anything else —
+    /// a lone surrogate, a truncated escape, bad hex — fails the parse
+    /// instead of standing in a `?`, so a malformed trace is rejected rather
+    /// than silently read as valid with the wrong value.
+    fn unicode_escape(&mut self) -> Option<char> {
+        let hex = self.b.get(self.i..self.i + 4)?;
+        self.i += 4;
+        let n = u32::from_str_radix(std::str::from_utf8(hex).ok()?, 16).ok()?;
+        if (0xDC00..=0xDFFF).contains(&n) {
+            return None; // lone low surrogate
+        }
+        if !(0xD800..=0xDBFF).contains(&n) {
+            return char::from_u32(n);
+        }
+        if self.b.get(self.i..self.i + 2) != Some(b"\\u") {
+            return None; // high surrogate not followed by another escape
+        }
+        self.i += 2;
+        let low_hex = self.b.get(self.i..self.i + 4)?;
+        self.i += 4;
+        let low = u32::from_str_radix(std::str::from_utf8(low_hex).ok()?, 16).ok()?;
+        if !(0xDC00..=0xDFFF).contains(&low) {
+            return None; // high surrogate not followed by a low one
+        }
+        char::from_u32(0x10000 + (n - 0xD800) * 0x400 + (low - 0xDC00))
+    }
+
     fn string(&mut self) -> Option<String> {
         if !self.eat(b'"') {
             return None;
@@ -89,12 +118,7 @@ impl<'a> P<'a> {
                         b'r' => s.push('\r'),
                         b'b' => s.push('\u{8}'),
                         b'f' => s.push('\u{c}'),
-                        b'u' => {
-                            let hex = self.b.get(self.i..self.i + 4)?;
-                            self.i += 4;
-                            let n = u32::from_str_radix(std::str::from_utf8(hex).ok()?, 16).ok()?;
-                            s.push(char::from_u32(n).unwrap_or('?'));
-                        }
+                        b'u' => s.push(self.unicode_escape()?),
                         other => s.push(other as char),
                     }
                 }
@@ -507,6 +531,47 @@ mod tests {
             render(&parse_json(r##"{"a":1,"#meta":{}}"##).unwrap()),
             "{a: 1}"
         );
+    }
+
+    #[test]
+    fn surrogate_pairs_combine_into_one_supplementary_plane_character() {
+        // The escapes decode to U+1F600 and U+1F601 (two different emoji).
+        // Decoded independently, both surrogates are invalid scalar values
+        // on their own and used to collapse to the same "?" — hiding that
+        // these are two different characters, not one repeated.
+        const A: &str = "\"\\uD83D\\uDE00\"";
+        const B: &str = "\"\\uD83D\\uDE01\"";
+        assert_eq!(render(&parse_json(A).unwrap()), "\u{1F600}");
+        assert_eq!(render(&parse_json(B).unwrap()), "\u{1F601}");
+        assert_ne!(parse_json(A), parse_json(B));
+    }
+
+    #[test]
+    fn a_reader_sees_the_emoji_states_as_changed_not_masked_to_question_marks() {
+        // The issue's own reproduction: one variable across two states whose
+        // values are distinct escaped emoji. Before the fix both rendered as
+        // "??" and `changed(1)` came back empty.
+        let text = "{\
+            \"vars\": [\"status\"],\
+            \"states\": [\
+                {\"status\": \"\\uD83D\\uDE00\"},\
+                {\"status\": \"\\uD83D\\uDE01\"}\
+            ]\
+        }";
+        let t = Trace::parse(text).expect("parses");
+        assert_eq!(t.states[0][0], "\u{1F600}");
+        assert_eq!(t.states[1][0], "\u{1F601}");
+        assert_eq!(t.changed(1), vec![0]);
+    }
+
+    #[test]
+    fn a_malformed_surrogate_escape_fails_the_parse_instead_of_reading_as_question_mark() {
+        // A lone high surrogate with no following \u escape at all.
+        assert_eq!(parse_json("\"\\uD83D\""), None);
+        // A high surrogate followed by an escape that is not a low surrogate.
+        assert_eq!(parse_json("\"\\uD83D\\u0041\""), None);
+        // A lone low surrogate, with no preceding high surrogate.
+        assert_eq!(parse_json("\"\\uDE00\""), None);
     }
 
     #[test]
