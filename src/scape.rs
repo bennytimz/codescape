@@ -734,14 +734,20 @@ impl CodeScape {
         let overlay = self.build_overlay(&root, &sources);
         let mut layout = Layout::build(&sources, &repo);
         let palette = syntax_palette();
-        let (minimap, texel) = atlas::build_minimap(
+        let (minimap, texel) = match atlas::build_minimap(
             &mut layout,
             &sources,
             &palette,
             &overlay,
             self.opts.atlas_size,
             CPU_MIP_LEVELS,
-        );
+        ) {
+            Ok(built) => built,
+            Err(e) => {
+                eprintln!("codescape: {e}");
+                std::process::exit(2);
+            }
+        };
         let ttf = self.bundled_font(cx).expect("bundled monospace font");
         let font = atlas::build_font(&ttf);
         let minimap = upload(cx, minimap, true);

@@ -17,11 +17,27 @@ fn pack(c: [f32; 3], a: f32) -> u32 {
     (b(a) << 24) | (b(c[0]) << 16) | (b(c[1]) << 8) | b(c[2])
 }
 
+/// The packer gives up once the texel has grown this large: every tile's
+/// width and height are already clamped near their 2-texel padding floor by
+/// then, so a larger texel cannot shrink the packed layout any further.
+const MAX_TEXEL: f32 = 4096.0;
+
+/// The smallest atlas this packer will attempt. Below this, `height`'s
+/// rounding to a multiple of 64 has no room to stay within `max_size`, and a
+/// handful of files already cannot share even one packed row.
+const MIN_ATLAS_SIZE: usize = 64;
+
 /// Packs every file's minimap into one atlas no larger than `max_size`²,
 /// choosing the finest texel size (in world units) that fits. Writes each
 /// file's normalised uv rectangle into the layout. `mip_levels` reserves room
 /// for that many levels of [`append_mip_levels`], so building the chain later
 /// does not reallocate the atlas.
+///
+/// Fails rather than silently exceeding the bound: a `max_size` below
+/// [`MIN_ATLAS_SIZE`] (`0` included) is rejected up front, and if no texel up
+/// to [`MAX_TEXEL`] packs every file's minimum (2-texel-padded) tile within
+/// `max_size`, packing stops and reports it instead of returning an atlas
+/// taller than promised.
 pub fn build_minimap(
     layout: &mut Layout,
     sources: &[SourceFile],
@@ -29,7 +45,12 @@ pub fn build_minimap(
     overlay: &Overlay,
     max_size: usize,
     mip_levels: usize,
-) -> (Image, f32) {
+) -> Result<(Image, f32), String> {
+    if max_size < MIN_ATLAS_SIZE {
+        return Err(format!(
+            "atlas size {max_size} is below the minimum of {MIN_ATLAS_SIZE}"
+        ));
+    }
     let mut order: Vec<usize> = (0..layout.files.len()).collect();
     order.sort_by(|a, b| {
         layout.files[*b]
@@ -39,15 +60,24 @@ pub fn build_minimap(
             .unwrap()
     });
     let mut placed = Vec::new();
-    let mut texel = 1.0f32;
-    let mut height = 0;
-    for t in [1.0f32, 1.5, 2.0, 3.0, 4.0, 6.0, 8.0, 12.0, 16.0] {
+    let mut texel;
+    let mut height;
+    let mut t = 1.0f32;
+    loop {
         placed.clear();
         let (mut x, mut y, mut row_h) = (0usize, 0usize, 0usize);
+        // A tile wider than max_size can never be placed in any row at this
+        // texel (clamping x would just crop it), so this texel is rejected
+        // outright rather than packed with an overflowing row.
+        let mut every_tile_fits = true;
         for &f in &order {
             let r = layout.files[f].tile;
             let w = (r.w / t).ceil() as usize + 2;
             let h = (r.h / t).ceil() as usize + 2;
+            if w > max_size {
+                every_tile_fits = false;
+                break;
+            }
             if x + w > max_size {
                 x = 0;
                 y += row_h;
@@ -59,12 +89,23 @@ pub fn build_minimap(
         }
         height = y + row_h;
         texel = t;
-        if height <= max_size {
+        if every_tile_fits && height <= max_size {
             break;
         }
+        if t >= MAX_TEXEL {
+            return Err(format!(
+                "{} files do not fit a {max_size}x{max_size} atlas even at texel {MAX_TEXEL}",
+                order.len()
+            ));
+        }
+        t = (t * 1.5).min(MAX_TEXEL);
     }
     let width = max_size;
-    let height = height.next_multiple_of(64);
+    // Keep within the promised bound: round up to a 64-texel boundary only
+    // when that still fits, instead of letting the rounding itself push a
+    // packed height that fit `max_size` back over it (e.g. max_size=1000,
+    // packed height 990 must not become 1024).
+    let height = height.next_multiple_of(64).min(max_size);
     let mut data = Vec::with_capacity(width * height + mip_chain_extra(width, height, mip_levels));
     data.resize(width * height, 0u32);
 
@@ -109,14 +150,14 @@ pub fn build_minimap(
             (y as f32 + 1.0 + r.h / texel) / height as f32,
         ];
     }
-    (
+    Ok((
         Image {
             width,
             height,
             data,
         },
         texel,
-    )
+    ))
 }
 
 /// Everything a file's minimap is rasterised from, other than its own size.
@@ -398,5 +439,58 @@ mod tests {
         append_mip_levels(&mut img, 1);
         assert_eq!(img.data.len(), 3 + 1);
         assert_eq!(img.data[3], 0x20304050);
+    }
+
+    /// A handful of large synthetic files, each many lines of near-`COL_CHARS`
+    /// width, so every tile is already big relative to a small `max_size`.
+    fn big_synthetic_repo(files: usize, lines: usize) -> (Layout, Vec<SourceFile>) {
+        let line = "x".repeat(COL_CHARS - 1);
+        let body = std::iter::repeat_n(line.as_str(), lines)
+            .collect::<Vec<_>>()
+            .join("\n");
+        let sources: Vec<SourceFile> = (0..files)
+            .map(|i| crate::scan::classify(format!("f{i}.rs"), &body, crate::scan::Lang::Rust))
+            .collect();
+        let layout = Layout::build(&sources, "repo");
+        (layout, sources)
+    }
+
+    #[test]
+    fn minimap_never_exceeds_max_size_even_when_nothing_fits_cleanly() {
+        // One file whose tile packs (at texel 1.0, with the +2 padding) to
+        // exactly height 66 against max_size=66: the loop's own fit check
+        // passes immediately, but 66.next_multiple_of(64) == 128. Left
+        // unclamped, that rounding alone would hand back an atlas more than
+        // twice as tall as the max_size it was asked for.
+        let (mut layout, sources) = big_synthetic_repo(1, 32);
+        let palette = [[0.0, 0.0, 0.0]; 8];
+        let overlay = Overlay::empty(sources.len());
+        assert_eq!(layout.files[0].tile.h, 64.0);
+        let (img, _texel) =
+            build_minimap(&mut layout, &sources, &palette, &overlay, 66, 0).unwrap();
+        assert!(img.width <= 66);
+        assert!(img.height <= 66);
+    }
+
+    #[test]
+    fn rejects_an_atlas_too_small_to_hold_anything() {
+        let (mut layout, sources) = big_synthetic_repo(1, 10);
+        let palette = [[0.0, 0.0, 0.0]; 8];
+        let overlay = Overlay::empty(sources.len());
+        assert!(build_minimap(&mut layout, &sources, &palette, &overlay, 0, 0).is_err());
+    }
+
+    #[test]
+    fn errors_instead_of_panicking_when_too_many_files_for_the_atlas() {
+        // Even at the coarsest texel on the ladder, every tile settles to
+        // its 2-texel padding floor, so ~32 tiles fit per 64-wide row: this
+        // many large files can never pack into a 64-tall atlas at any
+        // texel, and must error rather than return an atlas taller than
+        // promised (or panic, as the original unbounded `width * height`
+        // indexing did for `--atlas 0`).
+        let (mut layout, sources) = big_synthetic_repo(2000, 20);
+        let palette = [[0.0, 0.0, 0.0]; 8];
+        let overlay = Overlay::empty(sources.len());
+        assert!(build_minimap(&mut layout, &sources, &palette, &overlay, 64, 0).is_err());
     }
 }

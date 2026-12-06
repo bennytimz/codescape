@@ -251,7 +251,7 @@ const KEYWORDS: &[&str] = &[
     "esac",
 ];
 
-fn classify(path: String, src: &str, lang: Lang) -> SourceFile {
+pub(crate) fn classify(path: String, src: &str, lang: Lang) -> SourceFile {
     let mut text = Vec::with_capacity(src.len());
     let mut line_starts = vec![0u32];
     for (i, line) in src.lines().enumerate() {
