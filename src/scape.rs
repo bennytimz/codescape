@@ -484,13 +484,16 @@ struct Options {
 
 impl Options {
     fn parse() -> Options {
+        Self::from_args(std::env::args().skip(1))
+    }
+    fn from_args<I: Iterator<Item = String>>(args: I) -> Options {
         let mut o = Options {
             parsed: true,
             record_fps: 30.0,
             atlas_size: 8192,
             ..Default::default()
         };
-        let mut args = std::env::args().skip(1);
+        let mut args = args;
         while let Some(a) = args.next() {
             match a.as_str() {
                 "--tour" => o.tour = true,
@@ -522,9 +525,12 @@ impl Options {
             o.tour = true;
         }
         // A trace records its own playback, parked on the spec; anything else
-        // records the tour.
+        // records the tour. A recording must still end after one pass: a
+        // looped tour's `advance` never returns `None` (see Tour::advance),
+        // so `--loop` would otherwise keep this writing frames forever.
         if o.record.is_some() && o.trace.is_none() {
             o.tour = true;
+            o.tour_loop = false;
             o.exit_after_tour = true;
         }
         o
@@ -1507,5 +1513,57 @@ impl Widget for CodeScape {
         self.area = self.draw_scene_texture.area();
         cx.set_pass_area(&self.scene_pass, self.area);
         DrawStep::done()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn args(words: &[&str]) -> impl Iterator<Item = String> {
+        words
+            .iter()
+            .map(|s| s.to_string())
+            .collect::<Vec<_>>()
+            .into_iter()
+    }
+
+    #[test]
+    fn record_disables_tour_loop_so_the_recording_still_ends() {
+        // Without `--record`, `--loop` is honored as asked.
+        let o = Options::from_args(args(&[".", "--tour", "--loop"]));
+        assert!(o.tour_loop, "a plain --tour --loop keeps looping");
+        assert!(!o.exit_after_tour);
+
+        // A looped tour's `advance` never returns `None` (see Tour::advance),
+        // so recording it would never stop: --record must win over --loop.
+        let o = Options::from_args(args(&[".", "--record", "/tmp/frames", "--loop"]));
+        assert!(
+            !o.tour_loop,
+            "--record must force a single pass so the recording ends"
+        );
+        assert!(o.tour);
+        assert!(o.exit_after_tour);
+
+        // Order shouldn't matter.
+        let o = Options::from_args(args(&[".", "--loop", "--record", "/tmp/frames"]));
+        assert!(!o.tour_loop);
+    }
+
+    #[test]
+    fn recording_a_trace_leaves_tour_loop_alone() {
+        // A trace recording parks its own playback on the spec (trace.looping
+        // is set independently in build-time setup) and never turns on the
+        // tour at all, so --loop here is simply unused, not overridden.
+        let o = Options::from_args(args(&[
+            ".",
+            "--record",
+            "/tmp/frames",
+            "--trace",
+            "ex.itf.json",
+            "--loop",
+        ]));
+        assert!(o.tour_loop);
+        assert!(!o.tour);
     }
 }
